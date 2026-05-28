@@ -1,0 +1,15 @@
+---
+description: Контекст проекта qmok — визуальный аудиоплеер на Rust
+alwaysApply: true
+---
+
+# Project Context
+
+- Репозиторий **qmok** — Rust desktop app: winit + egui + wgpu + rodio.
+- Это не web/backend шаблон: не добавлять HTTP-сервер, ORM, React и т.п. без явной задачи.
+- Источник истины — код и тесты в `src/`; начинать с `AGENTS.md`.
+- Архитектура: GUI-поток (окно, рендер, аудио) + фоновый `core` (`src/core.rs`).
+- Эффекты — WGSL через `include_str!`; переключение через `EffectKind` в `src/effects/mod.rs`.
+- Ошибки на границе приложения — `anyhow::Result`; GPU uniform — `bytemuck::{Pod, Zeroable}` + `#[repr(C)]`.
+- Комментарии в коде могут быть на русском — сохранять стиль существующих модулей.
+- Минимальный diff: не рефакторить соседние модули без запроса.

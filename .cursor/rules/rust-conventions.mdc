@@ -1,0 +1,58 @@
+---
+description: Rust-конвенции для qmok
+globs: "**/*.rs"
+alwaysApply: false
+---
+
+# Rust Conventions
+
+## Errors
+
+```rust
+// ✅ Граница app/main — anyhow
+pub fn run(...) -> anyhow::Result<()> { ... }
+
+// ✅ Контекст для rodio/IO
+Decoder::new(reader).context("Failed to decode audio")?;
+```
+
+Не глотать ошибки; для recoverable playback — `eprintln!` как в `App::playback_error`.
+
+## GPU uniforms
+
+```rust
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EffectUniforms {
+    time: f32,
+    // ... порядок полей = порядок в WGSL struct
+    _pad: f32,
+}
+```
+
+Добавляя поле — обновить WGSL struct и padding (WGSL uniform layout, 16-byte alignment).
+
+## Shaders
+
+- Эффекты: `include_str!("effects/foo.wgsl")` или через `EffectKind::shader_source()`.
+- Post-process: константа `POST_SHADER` в `renderer.rs`.
+
+## Style
+
+- `edition = "2021"`; без лишнего `unsafe`.
+- Публичные API новых типов — doc comment (`///`).
+- Не оставлять unused imports/variables.
+- `cargo fmt` перед commit.
+
+## Dependencies
+
+Не добавлять crate без нужды. Стек зафиксирован: wgpu 23, egui 0.30, winit 0.30, rodio 0.19.
+
+## Verify
+
+После изменений в `src/**/*.rs`:
+
+```bash
+cargo check
+cargo clippy -- -D warnings
+```

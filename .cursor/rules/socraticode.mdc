@@ -1,0 +1,53 @@
+---
+description: SocratiCode на каждой итерации работы с кодом — обязательный preflight
+alwaysApply: true
+---
+
+# SocratiCode — каждая итерация
+
+## Правило
+
+**На каждой итерации**, когда агент ищет, читает или меняет код в `src/` (включая `*.wgsl`), **первым шагом** — вызов SocratiCode через MCP (`plugin-socraticode-socraticode` или `user-socraticode`).
+
+Не начинать массовый `Read`/`Grep` по `src/` до `codebase_search` по текущей подзадаче.
+
+Перед вызовом — прочитать schema tool в `mcps/<server>/tools/*.json`.
+
+`projectPath` — абсолютный путь к **корню workspace** (репозиторий qmok).
+
+## Цикл одной итерации
+
+1. **`codebase_status`** — индекс и watcher.
+2. Индекс не готов → **`codebase_index`**, poll `codebase_status` до 100%.
+3. Watcher неактивен → **`codebase_watch`** `action: "start"` (один раз за сессию); иначе после правок в `src/` при stale index → **`codebase_update`**.
+4. **`codebase_search`** — запрос по **текущей подзадаче** этой итерации (не повторять старый query из прошлого turn без причины):
+   - Rust: `languageFilter: "rust"`.
+   - WGSL / эффекты: без `languageFilter` или `fileFilter: "src/effects"`.
+   - Сквозные правки (renderer + wgsl + app): search без фильтра или два targeted search.
+5. Перед правкой известного файла → **`codebase_graph_query`** или **`codebase_impact`**.
+6. Только затем — **`Read` / узкий `Grep`** по **1–3** путям из результатов.
+7. После сохранения изменений в `src/` — если watcher inactive: **`codebase_update`**.
+
+## Когда SocratiCode не нужен
+
+- Только документация/правила: `AGENTS.md`, `PROFILE.md`, `.cursor/rules/*`, `Cargo.toml` — **без** правок в `src/`.
+- MCP недоступен → узкий `Grep` по `src/`, в ответе явно: «SocratiCode недоступен».
+
+## Tool cheatsheet
+
+| Задача | Tool |
+|--------|------|
+| Старт / health итерации | `codebase_status` |
+| Первый индекс | `codebase_index` |
+| Свежий индекс после правок | `codebase_update`, `codebase_watch` |
+| Где живёт фича | `codebase_search` |
+| Зависимости файла | `codebase_graph_query` |
+| Blast radius правки | `codebase_impact` |
+| Архитектура | `codebase_graph_stats`, `codebase_graph_visualize` |
+| Справка | `codebase_about` |
+
+## Пустой search
+
+1. `codebase_status` → `codebase_update` / `codebase_index`.
+2. Снизить `minScore`, расширить query, убрать `fileFilter`.
+3. Только потом — узкий `Grep` по `src/`.

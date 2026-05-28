@@ -1,0 +1,14 @@
+---
+description: Навигация агента по репозиторию qmok
+alwaysApply: true
+---
+
+# Agent Navigation
+
+- Первый документ: `AGENTS.md`. Любая работа с `src/` — **сразу** цикл из `.cursor/rules/socraticode.mdc` (на каждой итерации).
+- Определить владельца модуля до правки (см. таблицу в `AGENTS.md`).
+- Новый визуальный эффект: `src/effects/*.wgsl` → `EffectKind` → pipeline в `renderer.rs` → клавиши в `app.rs`.
+- Изменение аудио/playback: `player.rs` → `audio.rs` → `audio_meter.rs`; не трогать wgpu без необходимости.
+- Изменение UI/темы: `ui.rs` и вызовы из `app.rs`; overlay не должен ломать wgpu render pass.
+- Uniform/post-process: править `renderer.rs` и соответствующий `.wgsl` в одном изменении.
+- После правок в `src/*.rs` или `src/**/*.wgsl`: `cargo check` и `cargo clippy -- -D warnings` (см. `rust-conventions.mdc`).

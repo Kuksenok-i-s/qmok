@@ -1,0 +1,33 @@
+---
+description: WGSL-шейдеры и связь с Rust uniform-структурами
+globs: "**/*.wgsl"
+alwaysApply: false
+---
+
+# WGSL Shaders
+
+## Layout sync
+
+Uniform-блоки должны совпадать с `EffectUniforms` / `PostUniforms` в `src/renderer.rs`:
+
+- Тот же порядок полей и типы (`f32`).
+- Padding-поля (`_pad`) для выравнивания vec4 — не удалять без синхронного изменения Rust.
+
+## Effect pipeline
+
+- Каждый эффект — отдельный файл в `src/effects/`.
+- Entry point: `@fragment fn fs_main(...) -> @location(0) vec4<f32>`.
+- Effect uniforms: `@group(0) @binding(0)` — time, resolution, intensity, speed, audio_level.
+- Post-process (`post_process.wgsl`): sampler `@binding(0)`, texture `@binding(1)`, `PostUniforms` `@binding(2)`.
+
+## Post-process
+
+- `post_process.wgsl` — blur/glow поверх scene texture; texel size из `PostUniforms`.
+
+## Adding an effect
+
+1. Создать `src/effects/new_effect.wgsl`.
+2. Добавить variant в `EffectKind`, `ALL`, `shader_source()`, `name()`.
+3. Проверить hotkeys в `app.rs` (1/2/3 или N/B cycle).
+
+Не хардкодить пути к текстурам вне bind group layout renderer.
