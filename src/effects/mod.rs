@@ -1,12 +1,14 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EffectKind {
+    ConcentricBloom,
     BlurredGradient,
     Plasma,
     NoiseFlow,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 3] = [
+    pub const ALL: [EffectKind; 4] = [
+        EffectKind::ConcentricBloom,
         EffectKind::BlurredGradient,
         EffectKind::Plasma,
         EffectKind::NoiseFlow,
@@ -33,6 +35,7 @@ impl EffectKind {
     /// Возвращает WGSL-исходник шейдера, встроенный в бинарь через `include_str!`.
     pub fn shader_source(self) -> &'static str {
         match self {
+            EffectKind::ConcentricBloom => include_str!("concentric_bloom.wgsl"),
             EffectKind::BlurredGradient => include_str!("blurred_gradient.wgsl"),
             EffectKind::Plasma => include_str!("plasma.wgsl"),
             EffectKind::NoiseFlow => include_str!("noise_flow.wgsl"),
@@ -42,6 +45,7 @@ impl EffectKind {
     /// Человекочитаемое имя эффекта для UI (подзаголовок плеера, overlay очереди).
     pub fn name(self) -> &'static str {
         match self {
+            EffectKind::ConcentricBloom => "Concentric Bloom",
             EffectKind::BlurredGradient => "Blurred Gradient",
             EffectKind::Plasma => "Plasma",
             EffectKind::NoiseFlow => "Noise Flow",

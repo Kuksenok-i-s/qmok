@@ -13,7 +13,7 @@ pub struct PlayerSettings {
 impl Default for PlayerSettings {
     fn default() -> Self {
         Self {
-            effect: EffectKind::BlurredGradient,
+            effect: EffectKind::ConcentricBloom,
             intensity: 1.0,
             speed: 1.0,
             blur: 0.0,

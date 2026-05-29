@@ -18,6 +18,8 @@ pub struct AudioPlayer {
     sink: Option<Sink>,
     track_path: Option<PathBuf>,
     track_name: String,
+    track_title: Option<String>,
+    track_artist: Option<String>,
     duration: f32,
     position: f32,
     playing: bool,
@@ -41,6 +43,8 @@ impl AudioPlayer {
             sink: None,
             track_path: None,
             track_name: String::from("no track"),
+            track_title: None,
+            track_artist: None,
             duration: 0.0,
             position: 0.0,
             playing: false,
@@ -55,6 +59,16 @@ impl AudioPlayer {
 
     pub fn track_name(&self) -> &str {
         &self.track_name
+    }
+
+    /// Заголовок из тегов (если есть).
+    pub fn track_title(&self) -> Option<&str> {
+        self.track_title.as_deref()
+    }
+
+    /// Исполнитель из тегов (если есть).
+    pub fn track_artist(&self) -> Option<&str> {
+        self.track_artist.as_deref()
     }
 
     pub fn has_track(&self) -> bool {
@@ -144,7 +158,10 @@ impl AudioPlayer {
             .and_then(|name| name.to_str())
             .unwrap_or("track")
             .to_string();
-        self.bpm = track_meta::read_bpm(&path);
+        let meta = track_meta::read_meta(&path);
+        self.bpm = meta.bpm;
+        self.track_title = meta.title;
+        self.track_artist = meta.artist;
         self.track_path = Some(path);
         self.sink = Some(sink);
         Ok(())
@@ -169,15 +186,6 @@ impl AudioPlayer {
         self.playing = false;
     }
 
-    pub fn stop(&mut self) -> Result<()> {
-        self.stop_sink();
-        self.position = 0.0;
-        self.segment_start_position = 0.0;
-        self.playing = false;
-        self.reload_sink_at(0.0, false)?;
-        Ok(())
-    }
-
     pub fn seek(&mut self, position: f32) -> Result<()> {
         if !self.has_track() {
             return Ok(());
@@ -195,6 +203,9 @@ impl AudioPlayer {
                     // get_pos() после try_seek — абсолютная позиция в файле.
                     self.segment_start_position = 0.0;
                     self.position = position;
+                    if !self.playing {
+                        sink.pause();
+                    }
                     return Ok(());
                 }
                 Err(SeekError::NotSupported { .. }) => {}
@@ -268,8 +279,7 @@ impl AudioPlayer {
             return;
         };
 
-        self.position =
-            self.segment_start_position + sink.get_pos().as_secs_f32();
+        self.position = self.segment_start_position + sink.get_pos().as_secs_f32();
 
         if self.duration <= 0.0 {
             self.duration = self.position;

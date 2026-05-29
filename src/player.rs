@@ -6,20 +6,30 @@ use std::time::Instant;
 use anyhow::Result;
 
 use crate::core::CoreHandle;
-use crate::core_protocol::{CoreCommand, NavMode, PlaylistInfo, QueueEntry, StateSnapshot};
+use crate::core_protocol::{
+    AlbumInfo, CoreCommand, NavMode, PlaylistInfo, QueueEntry, StateSnapshot,
+};
 use crate::time::Time;
+use crate::torrent_protocol::{TorrentCommand, TorrentSnapshot};
 use crate::visual::{VisualFrame, VisualSmoother};
+use tokio::sync::mpsc::UnboundedSender;
 
 /// GUI-фасад: команды в core, состояние из snapshot.
 pub struct Player {
     pub time: Time,
     cmd_tx: Sender<CoreCommand>,
     snapshot: Arc<Mutex<StateSnapshot>>,
+    torrent_cmd_tx: Option<UnboundedSender<TorrentCommand>>,
+    torrent_snapshot: Option<Arc<Mutex<TorrentSnapshot>>>,
     /// Якорь для плавной интерполяции позиции между обновлениями core (~16 ms).
     playback_anchor: f32,
     playback_anchor_at: Instant,
     last_track_name: String,
     visual: VisualSmoother,
+    /// Кэш core snapshot на один GUI-кадр (обновляется в `tick`).
+    frame_state: StateSnapshot,
+    /// Кэш torrent snapshot на один GUI-кадр.
+    frame_torrent: Option<TorrentSnapshot>,
 }
 
 impl Player {
@@ -28,26 +38,150 @@ impl Player {
             time: Time::new(),
             cmd_tx: core.cmd_tx.clone(),
             snapshot: Arc::clone(&core.snapshot),
+            torrent_cmd_tx: None,
+            torrent_snapshot: None,
             playback_anchor: 0.0,
             playback_anchor_at: Instant::now(),
             last_track_name: String::new(),
             visual: VisualSmoother::new(),
+            frame_state: StateSnapshot::default(),
+            frame_torrent: None,
         }
     }
 
-    fn state(&self) -> StateSnapshot {
-        self.snapshot
-            .lock()
-            .map(|g| g.clone())
+    pub fn attach_torrent(&mut self, torrent: &crate::torrent::TorrentHandle) {
+        self.torrent_cmd_tx = Some(torrent.cmd_tx.clone());
+        self.torrent_snapshot = Some(Arc::clone(&torrent.snapshot));
+    }
+
+    pub fn torrent_unlocked(&self) -> bool {
+        self.state().torrent_unlocked
+    }
+
+    pub fn set_torrent_unlocked(&mut self, unlocked: bool) {
+        let _ = self.cmd_tx.send(CoreCommand::SetTorrentUnlocked(unlocked));
+    }
+
+    pub fn torrent_download_dir(&self) -> PathBuf {
+        self.torrent_snap()
+            .map(|s| s.download_dir.clone())
+            .unwrap_or_else(|| {
+                crate::paths::resolve_download_dir(self.state().torrent_download_dir.as_deref())
+            })
+    }
+
+    pub fn torrent_entries(&self) -> Vec<crate::torrent_protocol::TorrentEntry> {
+        self.torrent_snap()
+            .map(|s| s.entries.clone())
             .unwrap_or_default()
     }
 
-    pub fn track_name(&self) -> String {
-        self.state().track_name
+    pub fn add_magnet(&mut self, magnet: String, overwrite: bool) {
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(TorrentCommand::AddMagnet { magnet, overwrite });
+        }
+    }
+
+    pub fn add_torrent_file(&mut self, path: PathBuf, overwrite: bool) {
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(TorrentCommand::AddTorrentFile { path, overwrite });
+        }
+    }
+
+    pub fn set_torrent_download_dir(&mut self, dir: PathBuf) {
+        let _ = self
+            .cmd_tx
+            .send(CoreCommand::SetTorrentDownloadDir(dir.clone()));
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(TorrentCommand::SetDownloadDir(dir));
+        }
+    }
+
+    pub fn remove_torrent(&self, info_hash: String) {
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(TorrentCommand::Remove { info_hash });
+        }
+    }
+
+    pub fn pause_torrent(&self, info_hash: String) {
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(TorrentCommand::Pause { info_hash });
+        }
+    }
+
+    pub fn resume_torrent(&self, info_hash: String) {
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(TorrentCommand::Resume { info_hash });
+        }
+    }
+
+    pub fn torrent_history(&self) -> Vec<crate::torrent_protocol::TorrentHistoryEntry> {
+        self.torrent_snap()
+            .map(|s| s.history.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn verify_torrent_history(&self, info_hash: String) {
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(TorrentCommand::VerifyHistory { info_hash });
+        }
+    }
+
+    pub fn resume_torrent_history(&self, info_hash: String) {
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(TorrentCommand::ResumeHistory { info_hash });
+        }
+    }
+
+    fn torrent_snap(&self) -> Option<&TorrentSnapshot> {
+        self.frame_torrent.as_ref()
+    }
+
+    fn state(&self) -> &StateSnapshot {
+        &self.frame_state
+    }
+
+    fn refresh_frame_cache(&mut self) {
+        self.frame_state = self
+            .snapshot
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        self.frame_torrent = self
+            .torrent_snapshot
+            .as_ref()
+            .and_then(|snap| snap.lock().ok().map(|guard| guard.clone()));
+    }
+
+    /// Отображаемый заголовок: тег title или имя файла.
+    pub fn display_title(&self) -> String {
+        let state = self.state();
+        state
+            .track_title
+            .clone()
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| state.track_name.clone())
+    }
+
+    /// Исполнитель из тегов (если есть).
+    pub fn track_artist(&self) -> Option<String> {
+        self.state().track_artist.clone().filter(|a| !a.is_empty())
+    }
+
+    pub fn track_path(&self) -> Option<String> {
+        self.state().track_path.clone()
     }
 
     pub fn has_track(&self) -> bool {
         self.state().has_track
+    }
+
+    pub fn track_liked(&self) -> bool {
+        self.state().track_liked
+    }
+
+    pub fn toggle_track_like(&mut self) {
+        let _ = self.cmd_tx.send(CoreCommand::ToggleTrackLike);
     }
 
     pub fn duration(&self) -> f32 {
@@ -115,7 +249,7 @@ impl Player {
     }
 
     pub fn queue(&self) -> Vec<QueueEntry> {
-        self.state().queue
+        self.state().queue.clone()
     }
 
     pub fn queue_index(&self) -> usize {
@@ -127,7 +261,7 @@ impl Player {
     }
 
     pub fn playlists(&self) -> Vec<PlaylistInfo> {
-        self.state().playlists
+        self.state().playlists.clone()
     }
 
     pub fn active_playlist_id(&self) -> i64 {
@@ -142,31 +276,45 @@ impl Player {
         let _ = self.cmd_tx.send(CoreCommand::RebuildSubdirPlaylists);
     }
 
+    pub fn refresh_library_albums(&mut self) {
+        let _ = self.cmd_tx.send(CoreCommand::RefreshLibraryAlbums);
+    }
+
+    pub fn library_albums(&self) -> Vec<AlbumInfo> {
+        self.state().library_albums.clone()
+    }
+
+    pub fn active_album_folder(&self) -> Option<String> {
+        self.state().active_album_folder.clone()
+    }
+
+    pub fn set_active_album(&mut self, folder: PathBuf) {
+        let _ = self.cmd_tx.send(CoreCommand::SetActiveAlbum(folder));
+    }
+
     pub fn has_library_root(&self) -> bool {
         self.state().library_root.is_some()
     }
 
     /// Обновляет визуальный таймер (независимо от аудио) и якорь позиции для UI.
     pub fn tick(&mut self) {
-        let state = self.state();
-        self.sync_playback_anchor(&state);
+        self.refresh_frame_cache();
+        self.sync_playback_anchor();
 
         self.time.tick();
 
-        self.visual.update(
-            self.time.elapsed,
-            self.audio_level(),
-            self.time.delta,
-        );
+        self.visual
+            .update(self.time.elapsed, self.audio_level(), self.time.delta);
 
-        if state.playing {
+        if self.frame_state.playing {
             self.time.play();
         } else {
             self.time.pause();
         }
     }
 
-    fn sync_playback_anchor(&mut self, state: &StateSnapshot) {
+    fn sync_playback_anchor(&mut self) {
+        let state = &self.frame_state;
         const DRIFT_THRESHOLD: f32 = 0.15;
 
         let track_changed = state.track_name != self.last_track_name;
@@ -227,19 +375,6 @@ impl Player {
         Ok(true)
     }
 
-    /// Только папка (рекурсивный scan).
-    pub fn open_folder_dialog(&mut self) -> Result<bool> {
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("Open folder")
-            .pick_folder()
-        else {
-            return Ok(false);
-        };
-
-        let _ = self.cmd_tx.send(CoreCommand::LoadFolder(dir));
-        Ok(true)
-    }
-
     pub fn play(&mut self) {
         let _ = self.cmd_tx.send(CoreCommand::Play);
     }
@@ -254,14 +389,6 @@ impl Player {
         } else {
             self.play();
         }
-    }
-
-    pub fn stop(&mut self) {
-        let _ = self.cmd_tx.send(CoreCommand::Stop);
-        self.time.stop();
-        self.visual.reset();
-        self.playback_anchor = 0.0;
-        self.playback_anchor_at = Instant::now();
     }
 
     pub fn seek(&mut self, position: f32) {

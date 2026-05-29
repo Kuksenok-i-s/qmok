@@ -12,15 +12,30 @@ pub const DEFAULT_BPM: f32 = 120.0;
 const MIN_BPM: f32 = 40.0;
 const MAX_BPM: f32 = 220.0;
 
-/// Читает BPM из тегов файла; при ошибке или отсутствии — [`DEFAULT_BPM`].
-pub fn read_bpm(path: &Path) -> f32 {
-    try_read_bpm(path)
-        .filter(|bpm| bpm.is_finite())
-        .map(|bpm| bpm.clamp(MIN_BPM, MAX_BPM))
-        .unwrap_or(DEFAULT_BPM)
+/// Метаданные трека из тегов: для UI (title/artist) и визуала (bpm).
+#[derive(Debug, Clone)]
+pub struct TrackMeta {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub bpm: f32,
 }
 
-fn try_read_bpm(path: &Path) -> Option<f32> {
+impl Default for TrackMeta {
+    fn default() -> Self {
+        Self {
+            title: None,
+            artist: None,
+            bpm: DEFAULT_BPM,
+        }
+    }
+}
+
+/// Читает title/artist/BPM одним проходом; при ошибке — значения по умолчанию.
+pub fn read_meta(path: &Path) -> TrackMeta {
+    try_read_meta(path).unwrap_or_default()
+}
+
+fn try_read_meta(path: &Path) -> Option<TrackMeta> {
     let src = File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(src), Default::default());
 
@@ -38,19 +53,51 @@ fn try_read_bpm(path: &Path) -> Option<f32> {
         )
         .ok()?;
 
-    bpm_from_revision(probed.format.metadata().current())
+    let mut meta = TrackMeta::default();
+    if let Some(revision) = probed.format.metadata().current() {
+        apply_revision(revision, &mut meta);
+    }
+    Some(meta)
 }
 
-fn bpm_from_revision(revision: Option<&MetadataRevision>) -> Option<f32> {
-    let revision = revision?;
+fn apply_revision(revision: &MetadataRevision, meta: &mut TrackMeta) {
     for tag in revision.tags() {
-        if tag.std_key == Some(StandardTagKey::Bpm) {
-            if let Some(bpm) = parse_bpm_value(&tag.value) {
-                return Some(bpm);
+        match tag.std_key {
+            Some(StandardTagKey::TrackTitle) if meta.title.is_none() => {
+                meta.title = string_value(&tag.value);
             }
+            Some(StandardTagKey::Artist) if meta.artist.is_none() => {
+                meta.artist = string_value(&tag.value);
+            }
+            Some(StandardTagKey::AlbumArtist) if meta.artist.is_none() => {
+                meta.artist = string_value(&tag.value);
+            }
+            Some(StandardTagKey::Bpm) => {
+                if let Some(bpm) = parse_bpm_value(&tag.value)
+                    .filter(|bpm| bpm.is_finite())
+                    .map(|bpm| bpm.clamp(MIN_BPM, MAX_BPM))
+                {
+                    meta.bpm = bpm;
+                }
+            }
+            _ => {}
         }
     }
-    None
+}
+
+fn string_value(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::UnsignedInt(v) => v.to_string(),
+        Value::SignedInt(v) => v.to_string(),
+        Value::Float(v) => v.to_string(),
+        _ => return None,
+    };
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 fn parse_bpm_value(value: &Value) -> Option<f32> {
@@ -87,6 +134,9 @@ mod tests {
 
     #[test]
     fn default_when_missing() {
-        assert_eq!(read_bpm(Path::new("/nonexistent/track.wav")), DEFAULT_BPM);
+        let meta = read_meta(Path::new("/nonexistent/track.wav"));
+        assert_eq!(meta.bpm, DEFAULT_BPM);
+        assert!(meta.title.is_none());
+        assert!(meta.artist.is_none());
     }
 }

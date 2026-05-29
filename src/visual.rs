@@ -40,11 +40,6 @@ impl VisualSmoother {
         }
     }
 
-    pub fn reset(&mut self) {
-        self.time = 0.0;
-        self.audio_level = 0.0;
-    }
-
     pub fn update(&mut self, target_time: f32, target_audio: f32, delta: f32) {
         let time_blend = smooth_alpha(delta, Self::TIME_LAG_SECS);
         self.time += (target_time - self.time) * time_blend;
@@ -85,6 +80,7 @@ const BASE_MAX_RATE: f32 = 1.6;
 /// Множитель фазы эффекта от intensity (без audio_level).
 fn effect_time_factor(settings: &PlayerSettings, effect: EffectKind) -> f32 {
     match effect {
+        EffectKind::ConcentricBloom => 0.3 + settings.intensity * 0.3,
         EffectKind::BlurredGradient => 0.5 + settings.intensity * 0.5,
         EffectKind::Plasma => 0.8 + settings.intensity,
         EffectKind::NoiseFlow => 0.4 + settings.intensity * 0.8,

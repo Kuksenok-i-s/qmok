@@ -11,13 +11,13 @@ pub fn append(context: &str, err: impl std::fmt::Display) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let line = format!("[{timestamp}] {context}: {err}\n");
+    let line = format!("[{timestamp}] {context}: {err:#}\n");
 
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(LOG_FILE) {
         let _ = file.write_all(line.as_bytes());
     }
 
-    eprintln!("{context}: {err}");
+    eprintln!("{context}: {err:#}");
 }
 
 /// Логирует критическую ошибку и завершает процесс.

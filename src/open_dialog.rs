@@ -46,9 +46,7 @@ mod macos {
             panel.setCanChooseFiles(true);
             panel.setCanChooseDirectories(true);
             panel.setAllowsMultipleSelection(false);
-            panel.setMessage(Some(&NSString::from_str(
-                "Open audio file or folder",
-            )));
+            panel.setMessage(Some(&NSString::from_str("Open audio file or folder")));
 
             let response = panel.runModal();
             if response != NSModalResponseOK {

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::audio::AudioPlayer;
-use crate::core_protocol::{CoreCommand, PlaylistInfo, QueueEntry, StateSnapshot};
+use crate::core_protocol::{AlbumInfo, CoreCommand, PlaylistInfo, QueueEntry, StateSnapshot};
 use crate::error_log;
 use crate::playlist::PlaylistDb;
 
@@ -21,10 +21,7 @@ pub struct CoreHandle {
 }
 
 impl CoreHandle {
-    pub fn spawn(
-        initial_track: Option<PathBuf>,
-        autoplay_initial: bool,
-    ) -> Result<Self> {
+    pub fn spawn(initial_track: Option<PathBuf>, autoplay_initial: bool) -> Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(StateSnapshot::default()));
 
@@ -32,12 +29,8 @@ impl CoreHandle {
         let handle = thread::Builder::new()
             .name("qmok-core".into())
             .spawn(move || {
-                if let Err(err) = core_loop(
-                    cmd_rx,
-                    snapshot_clone,
-                    initial_track,
-                    autoplay_initial,
-                ) {
+                if let Err(err) = core_loop(cmd_rx, snapshot_clone, initial_track, autoplay_initial)
+                {
                     error_log::append("core", err);
                 }
             })
@@ -87,10 +80,11 @@ fn core_loop(
 
     if initial_track.is_none() {
         if let Ok(Some((path, position, volume))) = db.restore_session() {
-            if audio.load(&path).is_ok() {
+            if load_track(&mut audio, &mut db, &path, false).is_ok() {
                 audio.set_volume(volume);
                 let _ = audio.seek(position);
                 audio.pause();
+                let _ = db.persist_playback(audio.position(), false, volume);
             }
         }
     }
@@ -99,7 +93,7 @@ fn core_loop(
         load_track(&mut audio, &mut db, &path, autoplay_initial)?;
     }
 
-    publish_snapshot(&audio, &db, &snapshot);
+    publish_snapshot(&audio, &mut db, &snapshot);
 
     loop {
         match cmd_rx.recv_timeout(Duration::from_millis(TICK_MS)) {
@@ -119,8 +113,12 @@ fn core_loop(
             audio.pause();
         }
 
-        let _ = db.persist_playback(audio.position(), audio.has_track() && audio.is_playing(), audio.volume());
-        publish_snapshot(&audio, &db, &snapshot);
+        let _ = db.persist_playback(
+            audio.position(),
+            audio.has_track() && audio.is_playing(),
+            audio.volume(),
+        );
+        publish_snapshot(&audio, &mut db, &snapshot);
     }
 
     Ok(())
@@ -139,9 +137,6 @@ fn dispatch_command(cmd: CoreCommand, audio: &mut AudioPlayer, db: &mut Playlist
         }
         CoreCommand::Pause => {
             audio.pause();
-        }
-        CoreCommand::Stop => {
-            audio.stop()?;
         }
         CoreCommand::Seek(position) => {
             audio.seek(position)?;
@@ -188,6 +183,37 @@ fn dispatch_command(cmd: CoreCommand, audio: &mut AudioPlayer, db: &mut Playlist
                 load_track(audio, db, &path, audio.is_playing())?;
             }
         }
+        CoreCommand::RefreshLibraryAlbums => {
+            db.invalidate_library_albums();
+            if let Some(root) = db.library_root() {
+                let _ = db.build_playlists_from_subdirs(&root);
+            }
+        }
+        CoreCommand::SetActiveAlbum(folder) => {
+            if let Some(path) = db.activate_album_folder(folder.as_path())? {
+                load_track(audio, db, &path, audio.is_playing())?;
+            }
+        }
+        CoreCommand::ToggleTrackLike => {
+            if let Some(path) = db.current_path() {
+                db.toggle_track_like(&path)?;
+            }
+        }
+        CoreCommand::LoadFolderPlay(dir) => {
+            load_folder(audio, db, dir.as_path(), true)?;
+        }
+        CoreCommand::SetTorrentUnlocked(unlocked) => {
+            db.set_app_state(
+                crate::paths::TORRENT_UNLOCKED_KEY,
+                if unlocked { "1" } else { "0" },
+            )?;
+        }
+        CoreCommand::SetTorrentDownloadDir(dir) => {
+            db.set_app_state(
+                crate::paths::TORRENT_DOWNLOAD_DIR_KEY,
+                &dir.to_string_lossy(),
+            )?;
+        }
         CoreCommand::Shutdown => {}
     }
     Ok(())
@@ -205,7 +231,12 @@ fn load_folder(audio: &mut AudioPlayer, db: &mut PlaylistDb, dir: &Path, play: b
     Ok(())
 }
 
-fn load_track(audio: &mut AudioPlayer, db: &mut PlaylistDb, path: &PathBuf, play: bool) -> Result<()> {
+fn load_track(
+    audio: &mut AudioPlayer,
+    db: &mut PlaylistDb,
+    path: &PathBuf,
+    play: bool,
+) -> Result<()> {
     audio.load(path)?;
     db.load_track(path.clone(), audio.duration())?;
     if play {
@@ -216,7 +247,7 @@ fn load_track(audio: &mut AudioPlayer, db: &mut PlaylistDb, path: &PathBuf, play
     Ok(())
 }
 
-fn publish_snapshot(audio: &AudioPlayer, db: &PlaylistDb, snapshot: &Arc<Mutex<StateSnapshot>>) {
+fn publish_snapshot(audio: &AudioPlayer, db: &mut PlaylistDb, snapshot: &Arc<Mutex<StateSnapshot>>) {
     let playing = audio.is_playing();
     let queue: Vec<QueueEntry> = db
         .active_queue_entries()
@@ -229,8 +260,11 @@ fn publish_snapshot(audio: &AudioPlayer, db: &PlaylistDb, snapshot: &Arc<Mutex<S
         .into_iter()
         .map(|(id, name)| PlaylistInfo { id, name })
         .collect();
+    let library_albums: Vec<AlbumInfo> = db.library_albums().unwrap_or_default();
     let state = StateSnapshot {
         track_name: audio.track_name().to_string(),
+        track_title: audio.track_title().map(str::to_string),
+        track_artist: audio.track_artist().map(str::to_string),
         has_track: audio.has_track(),
         position: audio.position(),
         duration: audio.duration(),
@@ -242,11 +276,27 @@ fn publish_snapshot(audio: &AudioPlayer, db: &PlaylistDb, snapshot: &Arc<Mutex<S
         queue,
         playlists,
         active_playlist_id: db.active_playlist_id(),
-        library_root: db
-            .library_root()
+        library_albums,
+        active_album_folder: db
+            .album_folder()
             .map(|p| p.to_string_lossy().into_owned()),
+        library_root: db.library_root().map(|p| p.to_string_lossy().into_owned()),
         volume: audio.volume(),
         bpm: audio.bpm(),
+        track_path: db.current_path().map(|p| p.to_string_lossy().into_owned()),
+        track_liked: db
+            .current_path()
+            .map(|p| db.is_track_liked(&p).unwrap_or(false))
+            .unwrap_or(false),
+        torrent_unlocked: db
+            .get_app_state(crate::paths::TORRENT_UNLOCKED_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1"),
+        torrent_download_dir: db
+            .get_app_state(crate::paths::TORRENT_DOWNLOAD_DIR_KEY)
+            .ok()
+            .flatten(),
     };
 
     if let Ok(mut guard) = snapshot.lock() {

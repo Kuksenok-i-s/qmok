@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
-use crate::core_protocol::NavMode;
+use crate::core_protocol::{AlbumInfo, NavMode};
 
 pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "aac", "m4a"];
+pub const LIKED_PLAYLIST_NAME: &str = "Liked";
 
 const DB_FILE: &str = "qmok.db";
 
@@ -30,6 +31,8 @@ pub struct PlaylistDb {
     queue_index: usize,
     nav_mode: NavMode,
     active_playlist_id: i64,
+    /// Кэш списка альбомов (`scan_subdir_playlists` + лайки).
+    library_albums_cache: Option<Vec<AlbumInfo>>,
 }
 
 impl PlaylistDb {
@@ -43,6 +46,7 @@ impl PlaylistDb {
             queue_index: 0,
             nav_mode: NavMode::Album,
             active_playlist_id: 1,
+            library_albums_cache: None,
         };
         db.init_schema()?;
         Ok(db)
@@ -88,10 +92,8 @@ impl PlaylistDb {
             .conn
             .query_row("SELECT COUNT(*) FROM playlists", [], |row| row.get(0))?;
         if count == 0 {
-            self.conn.execute(
-                "INSERT INTO playlists (id, name) VALUES (1, 'default')",
-                [],
-            )?;
+            self.conn
+                .execute("INSERT INTO playlists (id, name) VALUES (1, 'default')", [])?;
         }
         Ok(())
     }
@@ -283,6 +285,7 @@ impl PlaylistDb {
             self.queue_index = 0;
         }
 
+        self.invalidate_library_albums();
         Ok(subdirs.len())
     }
 
@@ -293,6 +296,82 @@ impl PlaylistDb {
             .map(PathBuf::from)
     }
 
+    pub fn album_folder(&self) -> Option<&PathBuf> {
+        self.album_folder.as_ref()
+    }
+
+    pub fn invalidate_library_albums(&mut self) {
+        self.library_albums_cache = None;
+    }
+
+    /// Список альбомов library root; лайкнутые альбомы — в начале.
+    pub fn library_albums(&mut self) -> Result<Vec<AlbumInfo>> {
+        if let Some(cache) = &self.library_albums_cache {
+            return Ok(cache.clone());
+        }
+
+        let Some(root) = self.library_root() else {
+            return Ok(Vec::new());
+        };
+
+        let liked_paths = self.liked_track_paths()?;
+        let subdirs = Self::scan_subdir_playlists(&root)?;
+        let mut albums: Vec<AlbumInfo> = subdirs
+            .into_iter()
+            .map(|playlist| {
+                let dir_key = playlist.dir.to_string_lossy();
+                let has_liked = liked_paths.iter().any(|liked| {
+                    liked.starts_with(dir_key.as_ref())
+                        || playlist.tracks.iter().any(|track| {
+                            track.to_string_lossy().as_ref() == liked.as_str()
+                        })
+                });
+                AlbumInfo {
+                    folder_path: playlist.dir.to_string_lossy().into_owned(),
+                    name: playlist.name,
+                    has_liked,
+                }
+            })
+            .collect();
+
+        albums.sort_by(|a, b| {
+            match (a.has_liked, b.has_liked) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.name.cmp(&b.name),
+            }
+        });
+
+        self.library_albums_cache = Some(albums.clone());
+        Ok(albums)
+    }
+
+    /// Переключает album-очередь на папку альбома; возвращает первый трек.
+    pub fn activate_album_folder(&mut self, folder: &Path) -> Result<Option<PathBuf>> {
+        let mut files = Vec::new();
+        collect_audio_files_recursive(folder, &mut files)?;
+        files.sort();
+        if files.is_empty() {
+            anyhow::bail!("No audio in album {}", folder.display());
+        }
+        self.set_album_queue(folder, files, None)?;
+        self.invalidate_library_albums();
+        Ok(self.current_path())
+    }
+
+    fn liked_track_paths(&self) -> Result<Vec<String>> {
+        let Some(liked_id) = self.liked_playlist_id()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT track_path FROM playlist_items WHERE playlist_id = ?1 ORDER BY sort_order ASC",
+        )?;
+        let paths = stmt
+            .query_map(params![liked_id], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
     fn set_library_root(&self, root: &Path) -> Result<()> {
         self.set_state("library_root", &root.to_string_lossy())
     }
@@ -301,19 +380,19 @@ impl PlaylistDb {
     pub fn build_folder_queue(&mut self, dir: &Path, start_path: Option<&Path>) -> Result<()> {
         let files = Self::scan_audio_files(dir)?;
         if files.is_empty() {
-            anyhow::bail!(
-                "No supported audio files in {}",
-                dir.display()
-            );
+            anyhow::bail!("No supported audio files in {}", dir.display());
         }
         self.set_library_root(dir)?;
         self.set_album_queue(dir, files, start_path)?;
+        self.invalidate_library_albums();
         Ok(())
     }
 
     /// Сканирует директорию трека заново и сохраняет album-очередь в БД.
     pub fn build_album_queue(&mut self, track_path: &Path) -> Result<()> {
-        let dir = track_path.parent().context("Track has no parent directory")?;
+        let dir = track_path
+            .parent()
+            .context("Track has no parent directory")?;
 
         let mut files: Vec<PathBuf> = fs::read_dir(dir)?
             .filter_map(|entry| entry.ok())
@@ -473,6 +552,78 @@ impl PlaylistDb {
         Ok(())
     }
 
+    pub fn liked_playlist_id(&self) -> Result<Option<i64>> {
+        match self.conn.query_row(
+            "SELECT id FROM playlists WHERE name = ?1",
+            params![LIKED_PLAYLIST_NAME],
+            |row| row.get(0),
+        ) {
+            Ok(id) => Ok(Some(id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn ensure_liked_playlist(&self) -> Result<i64> {
+        upsert_playlist(&self.conn, LIKED_PLAYLIST_NAME)
+    }
+
+    pub fn is_track_liked(&self, path: &Path) -> Result<bool> {
+        let Some(liked_id) = self.liked_playlist_id()? else {
+            return Ok(false);
+        };
+        let path_str = path.to_string_lossy().to_string();
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?1 AND track_path = ?2",
+            params![liked_id, path_str],
+            |row| row.get(0),
+        )?;
+        Ok(exists > 0)
+    }
+
+    /// Добавляет или удаляет трек из плейлиста Liked; возвращает новое состояние.
+    pub fn toggle_track_like(&mut self, path: &Path) -> Result<bool> {
+        let liked_id = self.ensure_liked_playlist()?;
+        let path_str = path.to_string_lossy().to_string();
+        let currently_liked = self.is_track_liked(path)?;
+
+        if currently_liked {
+            self.conn.execute(
+                "DELETE FROM playlist_items WHERE playlist_id = ?1 AND track_path = ?2",
+                params![liked_id, path_str],
+            )?;
+            compact_playlist_sort_order(&self.conn, liked_id)?;
+        } else {
+            let max_order: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) FROM playlist_items WHERE playlist_id = ?1",
+                    params![liked_id],
+                    |row| row.get(0),
+                )
+                .unwrap_or(-1);
+            self.conn.execute(
+                "INSERT INTO playlist_items (playlist_id, track_path, sort_order)
+                 VALUES (?1, ?2, ?3)",
+                params![liked_id, path_str, max_order + 1],
+            )?;
+        }
+
+        if self.active_playlist_id == liked_id {
+            self.load_playlist_queue_from_db()?;
+            if currently_liked {
+                self.queue_index = self
+                    .queue_index
+                    .min(self.playlist_queue.len().saturating_sub(1));
+            } else if let Some(idx) = self.playlist_queue.iter().position(|p| p == path) {
+                self.queue_index = idx;
+            }
+        }
+
+        self.invalidate_library_albums();
+        Ok(!currently_liked)
+    }
+
     pub fn current_path(&self) -> Option<PathBuf> {
         self.active_queue().get(self.queue_index).cloned()
     }
@@ -582,6 +733,16 @@ impl PlaylistDb {
         Ok(())
     }
 
+    /// Читает значение из `app_state`.
+    pub fn get_app_state(&self, key: &str) -> Result<Option<String>> {
+        self.get_state(key)
+    }
+
+    /// Записывает значение в `app_state`.
+    pub fn set_app_state(&self, key: &str, value: &str) -> Result<()> {
+        self.set_state(key, value)
+    }
+
     fn get_state(&self, key: &str) -> Result<Option<String>> {
         let mut stmt = self
             .conn
@@ -598,11 +759,17 @@ impl PlaylistDb {
 pub fn is_audio_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| AUDIO_EXTENSIONS.iter().any(|&e| ext.eq_ignore_ascii_case(e)))
+        .is_some_and(|ext| {
+            AUDIO_EXTENSIONS
+                .iter()
+                .any(|&e| ext.eq_ignore_ascii_case(e))
+        })
 }
 
 fn collect_audio_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir).with_context(|| format!("Failed to read directory {}", dir.display()))? {
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("Failed to read directory {}", dir.display()))?
+    {
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
@@ -632,6 +799,28 @@ fn upsert_playlist(conn: &Connection, name: &str) -> Result<i64> {
 
     conn.execute("INSERT INTO playlists (name) VALUES (?1)", params![name])?;
     Ok(conn.last_insert_rowid())
+}
+
+fn compact_playlist_sort_order(conn: &Connection, playlist_id: i64) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT track_path FROM playlist_items WHERE playlist_id = ?1 ORDER BY sort_order ASC",
+    )?;
+    let paths: Vec<String> = stmt
+        .query_map(params![playlist_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    conn.execute(
+        "DELETE FROM playlist_items WHERE playlist_id = ?1",
+        params![playlist_id],
+    )?;
+    for (order, path) in paths.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO playlist_items (playlist_id, track_path, sort_order)
+             VALUES (?1, ?2, ?3)",
+            params![playlist_id, path, order as i64],
+        )?;
+    }
+    Ok(())
 }
 
 fn replace_playlist_items(conn: &Connection, playlist_id: i64, tracks: &[PathBuf]) -> Result<()> {
@@ -687,7 +876,10 @@ mod tests {
         let playlists = PlaylistDb::scan_subdir_playlists(&dir).unwrap();
         assert_eq!(playlists.len(), 3);
 
-        let root = playlists.iter().find(|p| p.name.contains("(root)")).unwrap();
+        let root = playlists
+            .iter()
+            .find(|p| p.name.contains("(root)"))
+            .unwrap();
         assert_eq!(root.tracks.len(), 1);
 
         let alpha = playlists.iter().find(|p| p.name == "alpha").unwrap();
@@ -730,6 +922,7 @@ mod tests {
             queue_index: 0,
             nav_mode: NavMode::Album,
             active_playlist_id: 1,
+            library_albums_cache: None,
         };
 
         let count = db.build_playlists_from_subdirs(&dir).unwrap();
@@ -811,6 +1004,120 @@ mod tests {
             .unwrap();
 
         assert_eq!(loaded, paths);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_track_like_creates_liked_playlist() {
+        let dir = std::env::temp_dir().join(format!("qmok_liked_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("fav.mp3");
+        fs::write(&track, b"").unwrap();
+
+        let db_path = dir.join("test.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+             CREATE TABLE playlist_items (
+                playlist_id INTEGER NOT NULL,
+                track_path TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                PRIMARY KEY (playlist_id, sort_order)
+             );
+             CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO playlists (id, name) VALUES (1, 'default')", [])
+            .unwrap();
+
+        let mut db = PlaylistDb {
+            conn,
+            album_folder: None,
+            album_queue: Vec::new(),
+            playlist_queue: Vec::new(),
+            queue_index: 0,
+            nav_mode: NavMode::Album,
+            active_playlist_id: 1,
+            library_albums_cache: None,
+        };
+
+        assert!(!db.is_track_liked(&track).unwrap());
+        assert!(db.toggle_track_like(&track).unwrap());
+        assert!(db.is_track_liked(&track).unwrap());
+
+        let liked_id = db.liked_playlist_id().unwrap().unwrap();
+        let names: Vec<String> = db
+            .list_playlists()
+            .unwrap()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert!(names.contains(&LIKED_PLAYLIST_NAME.to_string()));
+
+        assert!(!db.toggle_track_like(&track).unwrap());
+        assert!(!db.is_track_liked(&track).unwrap());
+
+        let count: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?1",
+                params![liked_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_albums_puts_liked_first() {
+        let dir = std::env::temp_dir().join(format!("qmok_albums_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("alpha")).unwrap();
+        fs::create_dir_all(dir.join("zulu")).unwrap();
+        let alpha_track = dir.join("alpha/a.mp3");
+        let zulu_track = dir.join("zulu/z.mp3");
+        fs::write(&alpha_track, b"").unwrap();
+        fs::write(&zulu_track, b"").unwrap();
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+             CREATE TABLE playlist_items (
+                playlist_id INTEGER NOT NULL,
+                track_path TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                PRIMARY KEY (playlist_id, sort_order)
+             );
+             CREATE TABLE app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO playlists (id, name) VALUES (1, 'default')", [])
+            .unwrap();
+
+        let mut db = PlaylistDb {
+            conn,
+            album_folder: None,
+            album_queue: Vec::new(),
+            playlist_queue: Vec::new(),
+            queue_index: 0,
+            nav_mode: NavMode::Album,
+            active_playlist_id: 1,
+            library_albums_cache: None,
+        };
+        db.set_library_root(&dir).unwrap();
+        assert!(db.toggle_track_like(&zulu_track).unwrap());
+        assert!(db.is_track_liked(&zulu_track).unwrap());
+
+        let albums = db.library_albums().unwrap();
+        assert_eq!(albums.len(), 2);
+        assert!(albums[0].has_liked);
+        assert_eq!(albums[0].name, "zulu");
+        assert!(!albums[1].has_liked);
+        assert_eq!(albums[1].name, "alpha");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

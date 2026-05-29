@@ -47,16 +47,4 @@ impl Time {
     pub fn pause(&mut self) {
         self.playing = false;
     }
-
-    /// Сбрасывает время в начало и ставит на паузу.
-    pub fn stop(&mut self) {
-        self.set_elapsed(0.0);
-        self.playing = false;
-    }
-
-    /// Устанавливает текущее время (например, при синхронизации с аудио).
-    pub fn set_elapsed(&mut self, seconds: f32) {
-        self.accumulated = seconds.max(0.0);
-        self.elapsed = self.accumulated;
-    }
 }

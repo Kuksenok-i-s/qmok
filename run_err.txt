@@ -1,0 +1,14 @@
+   Compiling qmok v0.1.0 (/Users/ikuksenok/qmok)
+error[E0382]: borrow of partially moved value: `full_output`
+   --> src/app.rs:283:21
+    |
+277 |                     .tessellate(full_output.shapes, full_output.pixels_per_point);
+    |                                 ------------------ value partially moved here
+...
+283 |                     &full_output,
+    |                     ^^^^^^^^^^^^ value borrowed here after partial move
+    |
+    = note: partial move occurs because `full_output.shapes` has type `std::vec::Vec<ClippedShape>`, which does not implement the `Copy` trait
+
+For more information about this error, try `rustc --explain E0382`.
+error: could not compile `qmok` (bin "qmok") due to 1 previous error
