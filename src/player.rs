@@ -54,6 +54,12 @@ impl Player {
         self.torrent_snapshot = Some(Arc::clone(&torrent.snapshot));
     }
 
+    fn send_torrent(&self, cmd: TorrentCommand) {
+        if let Some(tx) = &self.torrent_cmd_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
     pub fn torrent_unlocked(&self) -> bool {
         self.state().torrent_unlocked
     }
@@ -77,42 +83,30 @@ impl Player {
     }
 
     pub fn add_magnet(&mut self, magnet: String, overwrite: bool) {
-        if let Some(tx) = &self.torrent_cmd_tx {
-            let _ = tx.send(TorrentCommand::AddMagnet { magnet, overwrite });
-        }
+        self.send_torrent(TorrentCommand::AddMagnet { magnet, overwrite });
     }
 
     pub fn add_torrent_file(&mut self, path: PathBuf, overwrite: bool) {
-        if let Some(tx) = &self.torrent_cmd_tx {
-            let _ = tx.send(TorrentCommand::AddTorrentFile { path, overwrite });
-        }
+        self.send_torrent(TorrentCommand::AddTorrentFile { path, overwrite });
     }
 
     pub fn set_torrent_download_dir(&mut self, dir: PathBuf) {
         let _ = self
             .cmd_tx
             .send(CoreCommand::SetTorrentDownloadDir(dir.clone()));
-        if let Some(tx) = &self.torrent_cmd_tx {
-            let _ = tx.send(TorrentCommand::SetDownloadDir(dir));
-        }
+        self.send_torrent(TorrentCommand::SetDownloadDir(dir));
     }
 
     pub fn remove_torrent(&self, info_hash: String) {
-        if let Some(tx) = &self.torrent_cmd_tx {
-            let _ = tx.send(TorrentCommand::Remove { info_hash });
-        }
+        self.send_torrent(TorrentCommand::Remove { info_hash });
     }
 
     pub fn pause_torrent(&self, info_hash: String) {
-        if let Some(tx) = &self.torrent_cmd_tx {
-            let _ = tx.send(TorrentCommand::Pause { info_hash });
-        }
+        self.send_torrent(TorrentCommand::Pause { info_hash });
     }
 
     pub fn resume_torrent(&self, info_hash: String) {
-        if let Some(tx) = &self.torrent_cmd_tx {
-            let _ = tx.send(TorrentCommand::Resume { info_hash });
-        }
+        self.send_torrent(TorrentCommand::Resume { info_hash });
     }
 
     pub fn torrent_history(&self) -> Vec<crate::torrent_protocol::TorrentHistoryEntry> {
@@ -122,15 +116,11 @@ impl Player {
     }
 
     pub fn verify_torrent_history(&self, info_hash: String) {
-        if let Some(tx) = &self.torrent_cmd_tx {
-            let _ = tx.send(TorrentCommand::VerifyHistory { info_hash });
-        }
+        self.send_torrent(TorrentCommand::VerifyHistory { info_hash });
     }
 
     pub fn resume_torrent_history(&self, info_hash: String) {
-        if let Some(tx) = &self.torrent_cmd_tx {
-            let _ = tx.send(TorrentCommand::ResumeHistory { info_hash });
-        }
+        self.send_torrent(TorrentCommand::ResumeHistory { info_hash });
     }
 
     fn torrent_snap(&self) -> Option<&TorrentSnapshot> {

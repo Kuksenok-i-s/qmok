@@ -3,9 +3,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::db;
 use crate::torrent_protocol::{TorrentFileEntry, TorrentFileKind};
-
-pub const DB_FILE: &str = "qmok.db";
+use crate::util;
 
 /// Запись торрента в `qmok.db` (метаданные + файлы + опциональный `.torrent` BLOB).
 pub struct TorrentDb {
@@ -42,11 +42,9 @@ pub struct TorrentUpsert<'a> {
 
 impl TorrentDb {
     pub fn open() -> Result<Self> {
-        let conn = Connection::open(DB_FILE).context("Failed to open qmok.db for torrents")?;
+        let conn = db::open_db()?;
         conn.execute_batch(
             "
-            PRAGMA journal_mode=WAL;
-            PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS torrent_records (
                 info_hash TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -100,7 +98,7 @@ impl TorrentDb {
             torrent_bytes,
             added_at,
         } = row;
-        let added_at = added_at.unwrap_or_else(now_unix);
+        let added_at = added_at.unwrap_or_else(util::now_unix);
         let output_dir = output_dir.to_string_lossy();
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -149,7 +147,7 @@ impl TorrentDb {
         ok: bool,
         message: Option<String>,
     ) -> Result<()> {
-        self.set_verify_state(info_hash, now_unix(), ok, message)
+        self.set_verify_state(info_hash, util::now_unix(), ok, message)
     }
 
     pub fn set_verify_state(
@@ -233,17 +231,13 @@ impl TorrentDb {
         )?;
         let rows = stmt.query_map(params![info_hash], |row| {
             let kind_str: String = row.get(2)?;
-            let kind = match kind_str.as_str() {
-                "audio" => TorrentFileKind::Audio,
-                "cover" | "image" => TorrentFileKind::Image,
-                _ => {
-                    return Err(rusqlite::Error::InvalidColumnType(
-                        2,
-                        kind_str,
-                        rusqlite::types::Type::Text,
-                    ))
-                }
-            };
+            let kind = TorrentFileKind::from_label(&kind_str).ok_or_else(|| {
+                rusqlite::Error::InvalidColumnType(
+                    2,
+                    kind_str.clone(),
+                    rusqlite::types::Type::Text,
+                )
+            })?;
             Ok(TorrentFileEntry {
                 name: row.get(0)?,
                 size_bytes: row.get(1)?,
@@ -284,7 +278,7 @@ impl TorrentDb {
              ON CONFLICT(download_dir) DO UPDATE SET
                 dht_json = excluded.dht_json,
                 updated_at = excluded.updated_at",
-            params![download_dir, bytes, now_unix()],
+            params![download_dir, bytes, util::now_unix()],
         )?;
         Ok(())
     }
@@ -311,14 +305,6 @@ impl TorrentDb {
     }
 }
 
-fn now_unix() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,7 +314,7 @@ mod tests {
     fn upsert_and_read_roundtrip() {
         let dir = std::env::temp_dir().join(format!("qmok-torrent-db-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let _ = std::fs::remove_file(dir.join(super::DB_FILE));
+        let _ = std::fs::remove_file(dir.join(crate::db::DB_FILE));
         let prev = std::env::current_dir().unwrap();
         std::env::set_current_dir(&dir).unwrap();
 

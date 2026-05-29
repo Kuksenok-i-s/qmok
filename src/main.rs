@@ -2,6 +2,7 @@ mod app;
 mod audio;
 mod audio_meter;
 mod core;
+mod db;
 mod core_protocol;
 mod cover_art;
 mod effects;
@@ -21,13 +22,16 @@ mod torrent_protocol;
 mod torrent_util;
 mod track_meta;
 mod ui;
+mod util;
 mod visual;
+mod worker;
 
 use anyhow::Result;
 use std::path::PathBuf;
 
 /// Точка входа: запускает GUI и core в разных потоках.
 fn main() -> Result<()> {
+    error_log::install_panic_hook();
     frame_profile::init_from_env();
 
     let initial_track = std::env::args().nth(1).map(PathBuf::from);

@@ -5,11 +5,10 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 
 use crate::core_protocol::{AlbumInfo, NavMode};
+use crate::db;
 
 pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "aac", "m4a"];
 pub const LIKED_PLAYLIST_NAME: &str = "Liked";
-
-const DB_FILE: &str = "qmok.db";
 
 /// Плейлист, собранный из одной поддиректории (rglob внутри неё).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +36,7 @@ pub struct PlaylistDb {
 
 impl PlaylistDb {
     pub fn open() -> Result<Self> {
-        let conn = Connection::open(DB_FILE).context("Failed to open qmok.db")?;
+        let conn = db::open_db()?;
         let db = Self {
             conn,
             album_folder: None,

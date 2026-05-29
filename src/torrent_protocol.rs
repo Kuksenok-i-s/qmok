@@ -138,6 +138,14 @@ impl TorrentFileKind {
             TorrentFileKind::Image => "cover",
         }
     }
+
+    pub fn from_label(s: &str) -> Option<Self> {
+        match s {
+            "audio" => Some(TorrentFileKind::Audio),
+            "cover" | "image" => Some(TorrentFileKind::Image),
+            _ => None,
+        }
+    }
 }
 
 /// Один скачиваемый файл (audio или обложка).

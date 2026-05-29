@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,9 +9,10 @@ use crate::cover_art::IMAGE_EXTS;
 use crate::playlist::AUDIO_EXTENSIONS;
 use crate::torrent_db::{TorrentDb, TorrentUpsert};
 use crate::torrent_util::{
-    is_placeholder_torrent_name, name_from_file_paths, torrent_name_from_bytes,
+    is_info_hash, is_placeholder_torrent_name, name_from_file_paths, torrent_name_from_bytes,
 };
 use crate::torrent_protocol::{TorrentFileEntry, TorrentFileKind, TorrentVerifyStatus};
+use crate::util;
 
 const HISTORY_FILE: &str = "history.json";
 const HISTORY_TORRENTS_DIR: &str = "history";
@@ -96,7 +96,7 @@ impl TorrentHistoryStore {
                 added_at: Some(record.added_at),
             })?;
             if let Some(ok) = record.verify_ok {
-                let at = record.last_verified_at.unwrap_or_else(now_unix);
+                let at = record.last_verified_at.unwrap_or_else(util::now_unix);
                 self.db.set_verify_state(
                     &record.info_hash,
                     at,
@@ -338,11 +338,7 @@ impl TorrentHistoryStore {
 }
 
 fn stored_to_entry(file: &StoredFile) -> Option<TorrentFileEntry> {
-    let kind = match file.kind.as_str() {
-        "audio" => TorrentFileKind::Audio,
-        "cover" | "image" => TorrentFileKind::Image,
-        _ => return None,
-    };
+    let kind = TorrentFileKind::from_label(&file.kind)?;
     Some(TorrentFileEntry {
         name: file.name.clone(),
         size_bytes: file.size_bytes,
@@ -351,7 +347,7 @@ fn stored_to_entry(file: &StoredFile) -> Option<TorrentFileEntry> {
 }
 
 fn is_info_hash_dir(name: &str) -> bool {
-    name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+    is_info_hash(name)
 }
 
 fn short_hash(hash: &str) -> String {
@@ -364,13 +360,6 @@ fn download_dir_key(download_dir: &Path) -> String {
         .unwrap_or_else(|_| download_dir.to_path_buf())
         .to_string_lossy()
         .into_owned()
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn scan_media_files(root: &Path) -> (Vec<TorrentFileEntry>, u64) {

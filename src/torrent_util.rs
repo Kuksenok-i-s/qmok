@@ -114,25 +114,9 @@ pub fn torrent_file_paths_from_info(
 
 /// Человекочитаемое имя раздачи из `.torrent` bytes.
 pub fn torrent_name_from_bytes(bytes: &[u8]) -> Option<String> {
-    use librqbit::{torrent_from_bytes, ByteBuf};
-    let meta = torrent_from_bytes::<ByteBuf>(bytes).ok()?;
-    let paths: Vec<String> = if let Some(files) = meta.info.files.as_ref() {
-        files
-            .iter()
-            .map(|file| {
-                file.path
-                    .iter()
-                    .map(|part| decode_torrent_text(part.as_ref()))
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-            .collect()
-    } else {
-        match meta.info.name.as_ref() {
-            Some(name) => vec![decode_torrent_text(name.as_ref())],
-            None => Vec::new(),
-        }
-    };
+    use librqbit::{torrent_from_bytes, ByteBufOwned};
+    let meta = torrent_from_bytes::<ByteBufOwned>(bytes).ok()?;
+    let paths = torrent_file_paths_from_info(&meta.info);
     let root = meta
         .info
         .name
@@ -209,6 +193,11 @@ pub fn humanize_torrent_title(raw: &str) -> String {
     collapsed
 }
 
+/// 40-char lowercase hex info-hash.
+pub fn is_info_hash(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Заглушки вместо реального названия альбома/раздачи.
 pub fn is_placeholder_torrent_name(name: &str) -> bool {
     let trimmed = name.trim();
@@ -225,7 +214,7 @@ pub fn is_placeholder_torrent_name(name: &str) -> bool {
     if lower.starts_with("download ") && trimmed.len() <= "download ".len() + 8 {
         return true;
     }
-    trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    is_info_hash(trimmed)
 }
 
 fn longest_common_path_prefix(paths: &[Vec<&str>]) -> Option<Vec<String>> {

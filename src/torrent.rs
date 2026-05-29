@@ -32,6 +32,7 @@ use crate::torrent_util::{
     resolve_torrent_display_name, torrent_file_paths_from_info, torrent_info_hash_from_bytes,
     torrent_name_from_bytes,
 };
+use crate::worker;
 
 const RATIO_LIMIT: f64 = 1.0;
 const POLL_MS_CONNECTING: u64 = 2000;
@@ -105,7 +106,7 @@ enum TorrentEvent {
 pub struct TorrentHandle {
     pub cmd_tx: UnboundedSender<TorrentCommand>,
     pub snapshot: Arc<Mutex<TorrentSnapshot>>,
-    thread: TorrentThread,
+    handle: thread::JoinHandle<()>,
 }
 
 impl TorrentHandle {
@@ -121,10 +122,21 @@ impl TorrentHandle {
         let handle = thread::Builder::new()
             .name("qmok-torrent".into())
             .spawn(move || {
-                if let Err(err) =
+                // Торрент-подсистема не критична для плеера. Паники (включая
+                // ошибки времени в librqbit/chrono при сбитых системных часах)
+                // ловим здесь, чтобы они не валили весь процесс: детали уже
+                // записаны panic hook'ом, аудио/визуал продолжают работать.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     torrent_thread_main(cmd_rx, snapshot_clone, core_cmd_tx, initial_download_dir)
-                {
-                    error_log::append("torrent", err);
+                }));
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => error_log::append("torrent", err),
+                    Err(_) => error_log::append(
+                        "torrent",
+                        "torrent subsystem stopped after a panic; playback continues. \
+                         If this is a time error, check the machine's system clock/date.",
+                    ),
                 }
             })
             .context("Failed to spawn torrent thread")?;
@@ -132,34 +144,19 @@ impl TorrentHandle {
         Ok(Self {
             cmd_tx,
             snapshot,
-            thread: TorrentThread { handle },
+            handle,
         })
     }
 
     pub fn send(&self, cmd: TorrentCommand) {
         if self.cmd_tx.send(cmd).is_err() {
-            error_log::append(
-                "torrent",
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "torrent command channel closed",
-                ),
-            );
+            worker::log_command_dropped("torrent");
         }
     }
 
     pub fn join(self) {
-        if let Err(err) = self.thread.handle.join() {
-            error_log::append(
-                "torrent",
-                std::io::Error::other(format!("Torrent thread panicked: {err:?}")),
-            );
-        }
+        worker::join_worker("torrent", self.handle);
     }
-}
-
-struct TorrentThread {
-    handle: thread::JoinHandle<()>,
 }
 
 struct TrackedTorrent {
@@ -1517,30 +1514,25 @@ fn publish_snapshot(rt: &TorrentRuntime, snapshot: &Arc<Mutex<TorrentSnapshot>>)
     }
 
     for tracked in rt.tracked.values() {
-        let ui_stats = torrent_stats(rt, tracked.id).map(|stats| stats_to_ui(&stats));
-
-        let (
-            progress,
-            download_speed,
-            upload_speed,
-            downloaded_bytes,
-            total_bytes,
-            uploaded_bytes,
-            eta_label,
-        ) = ui_stats.unwrap_or((0.0, 0, 0, 0, tracked.total_bytes, 0, None));
+        let ui_stats = torrent_stats(rt, tracked.id)
+            .map(|stats| stats_to_ui(&stats))
+            .unwrap_or_else(|| TorrentStatsUi {
+                total_bytes: tracked.total_bytes,
+                ..TorrentStatsUi::default()
+            });
 
         entries.push(TorrentEntry {
             name: tracked.name.clone(),
             info_hash: tracked.info_hash.clone(),
-            progress,
+            progress: ui_stats.progress,
             state: tracked.state.clone(),
-            download_speed,
-            upload_speed,
-            downloaded_bytes,
-            total_bytes: total_bytes.max(tracked.total_bytes),
-            uploaded_bytes,
+            download_speed: ui_stats.download_speed,
+            upload_speed: ui_stats.upload_speed,
+            downloaded_bytes: ui_stats.downloaded_bytes,
+            total_bytes: ui_stats.total_bytes.max(tracked.total_bytes),
+            uploaded_bytes: ui_stats.uploaded_bytes,
             files: Arc::clone(&tracked.files),
-            eta_label,
+            eta_label: ui_stats.eta_label,
             output_dir: tracked.output_dir.clone(),
         });
     }
@@ -1565,7 +1557,18 @@ fn publish_snapshot(rt: &TorrentRuntime, snapshot: &Arc<Mutex<TorrentSnapshot>>)
     }
 }
 
-fn stats_to_ui(stats: &TorrentStats) -> (f32, u64, u64, u64, u64, u64, Option<String>) {
+#[derive(Debug, Clone, Default)]
+struct TorrentStatsUi {
+    progress: f32,
+    download_speed: u64,
+    upload_speed: u64,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    uploaded_bytes: u64,
+    eta_label: Option<String>,
+}
+
+fn stats_to_ui(stats: &TorrentStats) -> TorrentStatsUi {
     let progress = if stats.total_bytes > 0 {
         stats.progress_bytes as f32 / stats.total_bytes as f32
     } else {
@@ -1583,15 +1586,15 @@ fn stats_to_ui(stats: &TorrentStats) -> (f32, u64, u64, u64, u64, u64, Option<St
         })
         .unwrap_or((0, 0, None));
 
-    (
+    TorrentStatsUi {
         progress,
         download_speed,
         upload_speed,
-        stats.progress_bytes,
-        stats.total_bytes,
-        stats.uploaded_bytes,
+        downloaded_bytes: stats.progress_bytes,
+        total_bytes: stats.total_bytes,
+        uploaded_bytes: stats.uploaded_bytes,
         eta_label,
-    )
+    }
 }
 
 fn speed_bytes_per_sec(mbps: f64) -> u64 {

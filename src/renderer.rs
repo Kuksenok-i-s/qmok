@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::{Renderer as EguiRenderer, ScreenDescriptor};
 use wgpu::util::DeviceExt;
@@ -76,26 +76,35 @@ impl Renderer {
 
         let surface = instance.create_surface(window.clone())?;
 
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            })
-            .await
-            .ok_or_else(|| anyhow::anyhow!("No compatible GPU adapter found"))?;
+        let adapter = Self::request_adapter(&instance, &surface).await?;
+
+        let info = adapter.get_info();
+        let downlevel = adapter.get_downlevel_capabilities();
+        eprintln!(
+            "qmok: GPU adapter '{}' ({:?}, {:?}); shader model {:?}",
+            info.name, info.backend, info.device_type, downlevel.shader_model
+        );
+
+        // Самый консервативный профиль лимитов: WebGL2 / GLES3.0 — уровень очень
+        // старых встроек Intel (HD 3000/4000) и старых Nvidia/AMD. Наши шейдеры —
+        // только fullscreen-fragment с uniform + textureSample, без storage-буферов
+        // и compute, поэтому этого профиля достаточно. `using_resolution` поднимает
+        // лимиты размеров текстур до реальных у адаптера (для больших/HiDPI окон).
+        let required_limits =
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
 
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("qmok-device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
+                    required_limits,
                     memory_hints: Default::default(),
                 },
                 None,
             )
-            .await?;
+            .await
+            .context("Failed to create wgpu device")?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -192,6 +201,47 @@ impl Renderer {
             effect_pipelines,
             current_effect: settings.effect,
         })
+    }
+
+    /// Подбирает совместимый GPU-адаптер, перебирая варианты по убыванию
+    /// требований: производительный → энергоэффективный → любой → софт-фолбэк.
+    /// На некоторых машинах (интегрированный GPU, VM, удалённый рабочий стол)
+    /// `HighPerformance` без фолбэка не находит адаптер, поэтому нужен перебор.
+    async fn request_adapter(
+        instance: &wgpu::Instance,
+        surface: &wgpu::Surface<'static>,
+    ) -> Result<wgpu::Adapter> {
+        let candidates = [
+            (wgpu::PowerPreference::HighPerformance, false),
+            (wgpu::PowerPreference::LowPower, false),
+            (wgpu::PowerPreference::None, false),
+            (wgpu::PowerPreference::None, true),
+        ];
+
+        for (power_preference, force_fallback_adapter) in candidates {
+            if let Some(adapter) = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference,
+                    compatible_surface: Some(surface),
+                    force_fallback_adapter,
+                })
+                .await
+            {
+                return Ok(adapter);
+            }
+        }
+
+        // Последняя попытка: явно перебрать все адаптеры всех бэкендов и взять
+        // первый, который умеет рисовать в наш surface.
+        if let Some(adapter) = instance
+            .enumerate_adapters(wgpu::Backends::all())
+            .into_iter()
+            .find(|adapter| adapter.is_surface_supported(surface))
+        {
+            return Ok(adapter);
+        }
+
+        Err(anyhow::anyhow!("No compatible GPU adapter found"))
     }
 
     /// Переконфигурирует surface и scene texture под новый размер окна.

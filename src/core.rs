@@ -10,6 +10,7 @@ use crate::audio::AudioPlayer;
 use crate::core_protocol::{AlbumInfo, CoreCommand, PlaylistInfo, QueueEntry, StateSnapshot};
 use crate::error_log;
 use crate::playlist::PlaylistDb;
+use crate::worker;
 
 const TICK_MS: u64 = 16;
 
@@ -17,7 +18,7 @@ const TICK_MS: u64 = 16;
 pub struct CoreHandle {
     pub cmd_tx: Sender<CoreCommand>,
     pub snapshot: Arc<Mutex<StateSnapshot>>,
-    thread: CoreThread,
+    handle: thread::JoinHandle<()>,
 }
 
 impl CoreHandle {
@@ -39,34 +40,19 @@ impl CoreHandle {
         Ok(Self {
             cmd_tx,
             snapshot,
-            thread: CoreThread { handle },
+            handle,
         })
     }
 
     pub fn send(&self, cmd: CoreCommand) {
         if self.cmd_tx.send(cmd).is_err() {
-            error_log::append(
-                "core",
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "core command channel closed",
-                ),
-            );
+            worker::log_command_dropped("core");
         }
     }
 
     pub fn join(self) {
-        if let Err(err) = self.thread.handle.join() {
-            error_log::append(
-                "core",
-                std::io::Error::other(format!("Core thread panicked: {err:?}")),
-            );
-        }
+        worker::join_worker("core", self.handle);
     }
-}
-
-struct CoreThread {
-    handle: thread::JoinHandle<()>,
 }
 
 fn core_loop(
